@@ -21,6 +21,16 @@ class MainActivity : Activity() {
         if (hasFocus) hideSystemUi()
     }
 
+    override fun onPause() {
+        super.onPause()
+        gameView.saveNow()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (!gameView.onBack()) super.onBackPressed()
+    }
+
     @Suppress("DEPRECATION")
     private fun hideSystemUi() {
         window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
