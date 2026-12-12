@@ -3,19 +3,21 @@ package com.pizzarush.game
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.view.MotionEvent
 import android.view.View
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sign
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
@@ -34,6 +36,8 @@ class GameView(context: Context) : View(context) {
         val toppedChance: Float,
         val floorA: Int,
         val floorB: Int,
+        val diningA: Int,
+        val diningB: Int,
         val grass: Int,
         val idlePerMin: Int
     )
@@ -50,14 +54,17 @@ class GameView(context: Context) : View(context) {
         var stock = 0
     }
 
-    // kind: 0 oven speed, 1 capacity, 2 run speed, 3 2nd oven, 4 topping station,
-    //       5 recipe, 6 hire chef, 7 hire cashier, 8 train staff, 9 topping speed
+    // kind: 0 oven speed, 1 capacity, 2 run speed, 3 2nd oven, 4 topping station, 5 recipe,
+    //       6 hire chef, 7 hire cashier, 8 train staff, 9 topping speed, 10 hire cleaner,
+    //       11 install table (tag = table index), 12 install first oven, 13 open counter
     private class Pad(
         val rect: RectF,
         val title: String,
         val kind: Int,
         val baseCost: Int,
-        val maxLevel: Int
+        val maxLevel: Int,
+        val tag: Int = 0,
+        val gated: Boolean = true
     ) {
         var level = 0
         var paid = 0
@@ -65,14 +72,34 @@ class GameView(context: Context) : View(context) {
         fun cost(): Int = (baseCost * (1f + level * 0.75f)).toInt()
     }
 
-    private class Car(var x: Float, val needPlain: Int, val needTop: Int, val color: Int) {
-        var recvPlain = 0
-        var recvTop = 0
-        var state = 0           // 0 = queue, 2 = leaving
-        var targetX = x
+    private class Table(val cx: Float, val cy: Float, val col: Int) {
+        var installed = false
+        var state = 0           // 0 free, 1 busy, 2 dirty
+        var tip = 0
+        var claimed = false
+        val chairX: Float = if (col == 0) cx - 85f else cx + 85f
+        val gapY: Float = cy - 100f
+        val rect = RectF(cx - 55f, cy - 38f, cx + 55f, cy + 38f)
+        val zone = RectF(cx - 125f, cy - 80f, cx + 125f, cy + 80f)
     }
 
-    private class Staff(val isChef: Boolean, var x: Float, var y: Float) {
+    private class Customer(var x: Float, var y: Float, val shirt: Int, val needPlain: Int, val needTop: Int) {
+        var state = 0           // 0 queue, 1 walking, 2 eating
+        var recvPlain = 0
+        var recvTop = 0
+        var table = -1
+        var exiting = false
+        var route = FloatArray(0)
+        var idx = 0
+        var timer = 0f
+        var heart = 0f
+        var carry = 0
+        var tip = 0
+        var face = 1f
+    }
+
+    // role: 0 chef, 1 cashier, 2 cleaner
+    private class Staff(val role: Int, var x: Float, var y: Float) {
         var facing = 1f
         var state = 0
         var route = FloatArray(0)
@@ -80,20 +107,25 @@ class GameView(context: Context) : View(context) {
         var cargo = 0
         var timer = 0f
         var ovenIdx = 0
+        var tableIdx = 0
     }
 
     private class Popup(val x: Float, var y: Float, val text: String, val color: Int) {
         var t = 0f
     }
 
+    private class Spark(var x: Float, var y: Float, var vx: Float, var vy: Float, val color: Int) {
+        var life = 1.8f
+    }
+
     // ---------------------------------------------------------------- config
     private val levels = listOf(
         LevelConfig(1, "Downtown Slice", 12, 3.5f, 5.5f, 3, 15, 0.25f,
-            k(0xFFF5E6C8), k(0xFFEEDBB3), k(0xFF7CC66B), 24),
+            k(0xFFEADCDC), k(0xFFE3D2D2), k(0xFFF3D9B8), k(0xFFEBCB9F), k(0xFF7CC66B), 24),
         LevelConfig(2, "Beach Pizzeria", 20, 3.0f, 4.8f, 4, 18, 0.35f,
-            k(0xFFFFF3D6), k(0xFFFFE2A8), k(0xFFF2D49B), 54),
+            k(0xFFF3EBD2), k(0xFFEBE0C0), k(0xFFFFE9B8), k(0xFFFAD98F), k(0xFFF2D49B), 54),
         LevelConfig(3, "Mall Plaza", 30, 2.6f, 4.2f, 5, 22, 0.40f,
-            k(0xFFE3EAF2), k(0xFFD2DCE8), k(0xFF8FBF86), 110)
+            k(0xFFE3EAF2), k(0xFFD2DCE8), k(0xFFD9E3EC), k(0xFFC7D5E2), k(0xFF8FBF86), 110)
     )
     private var levelIndex = 0
     private val cfg: LevelConfig get() = levels[levelIndex]
@@ -104,33 +136,42 @@ class GameView(context: Context) : View(context) {
         "Ovens bake 8% faster",
         "Pizzas sell for 8% more"
     )
+    private val tips = arrayOf(
+        "Serve customers fast to earn more",
+        "Clean dirty tables to collect tips",
+        "Hire staff to earn while you are away",
+        "Upgrade your oven to bake faster"
+    )
 
     private val WW = 1000f
-    private val WH = 1800f
+    private val WH = 2500f
     private val density = context.resources.displayMetrics.density
     private val ovenMax = 10
     private val stationMax = 8
+    private val queueY0 = 770f
+    private val queueX = 860f
 
     private fun k(v: Long): Int = v.toInt()
 
-    private val carColors = intArrayOf(
-        k(0xFFE53935), k(0xFF1E88E5), k(0xFF43A047),
-        k(0xFFFB8C00), k(0xFF8E24AA), k(0xFF00ACC1)
-    )
+    private val shirts = intArrayOf(k(0xFF9CC3DD), k(0xFF9CC3DD), k(0xFF9CC3DD), k(0xFF2B3A67), k(0xFF3E7C3A))
+    private val tableCosts = intArrayOf(25, 40, 60, 80, 110, 140)
 
     // world rects
-    private val counterRect = RectF(520f, 350f, 940f, 430f)
-    private val dropZone = RectF(560f, 440f, 900f, 570f)
-    private val cashZone = RectF(300f, 440f, 480f, 570f)
-    private val carSpots = floatArrayOf(740f, 480f, 220f)
+    private val counterRect = RectF(520f, 600f, 960f, 680f)
+    private val dropZone = RectF(660f, 500f, 940f, 590f)
+    private val cashZone = RectF(330f, 500f, 500f, 590f)
+    private val binRect = RectF(535f, 510f, 605f, 575f)
+    private val binZone = RectF(500f, 480f, 640f, 598f)
+    private val moneyRect = RectF(250f, 740f, 410f, 860f)
     private val station = Station(
-        RectF(620f, 640f, 940f, 780f),
-        RectF(620f, 790f, 770f, 910f),
-        RectF(790f, 790f, 940f, 910f)
+        RectF(590f, 190f, 930f, 330f),
+        RectF(590f, 340f, 760f, 460f),
+        RectF(780f, 340f, 930f, 460f)
     )
 
     // paints
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bgPaint = Paint()
     private val dashP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 5f
@@ -141,9 +182,8 @@ class GameView(context: Context) : View(context) {
 
     // view transform
     private var sc = 1f
-    private var ox = 0f
-    private var oy = 0f
     private var hudH = 0f
+    private var camTop = 0f
 
     // persistent progress
     private val prefs = context.getSharedPreferences("pizzarush", Context.MODE_PRIVATE)
@@ -154,20 +194,24 @@ class GameView(context: Context) : View(context) {
     private val perks = IntArray(3)
     private var lastCollect = System.currentTimeMillis()
 
-    // screens: 0 = menu, 1 = playing
-    private var screen = 0
+    // screens: 0 = menu, 1 = playing, 2 = intro (splash + loading)
+    private var screen = 2
+    private var introT = 0f
 
     // level state
     private val ovens = ArrayList<Oven>()
     private val pads = ArrayList<Pad>()
-    private val cars = ArrayList<Car>()
+    private val tables = ArrayList<Table>()
+    private val customers = ArrayList<Customer>()
     private val staffList = ArrayList<Staff>()
     private val popups = ArrayList<Popup>()
-    private var px = 585f
-    private var py = 950f
+    private val sparks = ArrayList<Spark>()
+    private var px = 480f
+    private var py = 900f
     private var facing = 1f
     private var carriedPlain = 0
     private var carriedTop = 0
+    private var carriedTrash = 0
     private var capacity = 4
     private var moveSpeed = 340f
     private var ovenInterval = 2.8f
@@ -183,11 +227,28 @@ class GameView(context: Context) : View(context) {
     private var pickupTimer = 0f
     private var dropTimer = 0f
     private var stationTimer = 0f
+    private var takeTimer = 0f
+    private var cleanTimer = 0f
+    private var binTimer = 0f
     private var levelTime = 0f
     private var completed = false
     private var completeTimer = 0f
     private var stars = 3
     private var lastReward = 0
+    private var counterOpen = false
+    private var doorOpen = false
+    private var pileTaken = false
+    private var pileAmount = 230
+    private var cntPlain = 0
+    private var cntTop = 0
+    private var pizzasDelivered = 0
+
+    // task banner
+    private var taskTitle = ""
+    private var taskCur = 0
+    private var taskMax = 1
+    private var taskIcon = 0
+    private var taskTarget: RectF? = null
 
     private var time = 0f
     private var toast = ""
@@ -292,20 +353,33 @@ class GameView(context: Context) : View(context) {
     // ----------------------------------------------------------------- setup
     private fun resetLevel() {
         ovens.clear()
-        ovens.add(Oven(RectF(70f, 640f, 290f, 780f), RectF(70f, 790f, 290f, 910f), true))
-        ovens.add(Oven(RectF(330f, 640f, 550f, 780f), RectF(330f, 790f, 550f, 910f), false))
+        ovens.add(Oven(RectF(70f, 190f, 280f, 330f), RectF(70f, 340f, 280f, 460f), false))
+        ovens.add(Oven(RectF(330f, 190f, 540f, 330f), RectF(330f, 340f, 540f, 460f), false))
         station.unlocked = false
         station.queue = 0
         station.progress = 0f
         station.stock = 0
 
+        tables.clear()
+        val tx = floatArrayOf(190f, 440f)
+        val ty = floatArrayOf(1120f, 1300f, 1480f)
+        for (r in 0 until 3) {
+            for (cI in 0 until 2) tables.add(Table(tx[cI], ty[r], cI))
+        }
+
         pads.clear()
-        pads.add(Pad(RectF(330f, 790f, 550f, 910f), "2nd Oven", 3, 80, 1))
-        pads.add(Pad(RectF(620f, 790f, 940f, 910f), "Toppings", 4, 150, 1))
-        val cols = floatArrayOf(70f, 370f, 670f)
+        pads.add(Pad(ovens[0].zone, "Pizza Oven", 12, 50, 1, 0, false))
+        pads.add(Pad(RectF(counterRect), "Open Counter", 13, 100, 1, 0, false))
+        for (i in tables.indices) {
+            val t = tables[i]
+            pads.add(Pad(RectF(t.cx - 80f, t.cy - 55f, t.cx + 80f, t.cy + 55f), "Table", 11, tableCosts[i], 1, i, i >= 2))
+        }
+        pads.add(Pad(ovens[1].zone, "2nd Oven", 3, 80, 1))
+        pads.add(Pad(RectF(590f, 340f, 930f, 460f), "Toppings", 4, 150, 1))
+        val cols = floatArrayOf(30f, 254f, 478f)
         fun addPad(row: Int, col: Int, title: String, kind: Int, cost: Int, maxL: Int) {
-            val top = 1000f + row * 180f
-            pads.add(Pad(RectF(cols[col], top, cols[col] + 260f, top + 150f), title, kind, cost, maxL))
+            val top = 1600f + row * 170f
+            pads.add(Pad(RectF(cols[col], top, cols[col] + 210f, top + 140f), title, kind, cost, maxL))
         }
         addPad(0, 0, "Oven Speed", 0, 40, 3)
         addPad(0, 1, "Carry +3", 1, 50, 3)
@@ -315,22 +389,25 @@ class GameView(context: Context) : View(context) {
         addPad(1, 2, "Hire Cashier", 7, 100, 1)
         addPad(2, 0, "Train Staff", 8, 90, 3)
         addPad(2, 1, "Topping Speed", 9, 70, 2)
+        addPad(2, 2, "Hire Cleaner", 10, 90, 2)
 
-        cars.clear()
+        customers.clear()
         staffList.clear()
         popups.clear()
-        px = 585f
-        py = 950f
+        sparks.clear()
+        px = 480f
+        py = 900f
         facing = 1f
         carriedPlain = 0
         carriedTop = 0
+        carriedTrash = 0
         capacity = 4
         moveSpeed = 340f
         ovenInterval = 2.8f * (1f - 0.08f * perks[1])
         stationInterval = 2.0f
         recipeLevel = 0
         staffSkill = 0
-        wallet = 40 * perks[0]
+        wallet = 0
         cashPile = 0
         earned = 0
         served = 0
@@ -339,11 +416,22 @@ class GameView(context: Context) : View(context) {
         pickupTimer = 0f
         dropTimer = 0f
         stationTimer = 0f
+        takeTimer = 0f
+        cleanTimer = 0f
+        binTimer = 0f
         levelTime = 0f
         completed = false
         completeTimer = 0f
         lastReward = 0
-        toast = "Grab pizzas and serve the cars!"
+        counterOpen = false
+        doorOpen = false
+        pileTaken = false
+        pileAmount = 230 + 60 * levelIndex + 40 * perks[0]
+        cntPlain = 0
+        cntTop = 0
+        pizzasDelivered = 0
+        camTop = 0f
+        toast = "Take the money and build your restaurant!"
         toastT = 3.5f
     }
 
@@ -366,27 +454,39 @@ class GameView(context: Context) : View(context) {
             goMenu()
             return true
         }
+        if (screen == 2) {
+            screen = 0
+            return true
+        }
         return false
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        hudH = 80f * density
-        val availH = h - hudH
-        sc = min(w / WW, availH / WH)
-        ox = (w - WW * sc) / 2f
-        oy = hudH + (availH - WH * sc) / 2f
+        hudH = 146f * density
+        sc = w / WW
+        bgPaint.shader = LinearGradient(
+            0f, 0f, w * 0.3f, h.toFloat(),
+            intArrayOf(k(0xFF045E5C), k(0xFF3B9CF0), k(0xFF8E44E0), k(0xFF4A0A55)),
+            floatArrayOf(0f, 0.42f, 0.72f, 1f),
+            Shader.TileMode.CLAMP
+        )
     }
 
     // ---------------------------------------------------------------- update
-    private fun carried(): Int = carriedPlain + carriedTop
+    private fun carried(): Int = carriedPlain + carriedTop + carriedTrash
 
-    private fun frontCar(): Car? = cars.firstOrNull { it.state != 2 }
+    private fun padActive(pad: Pad): Boolean {
+        if (pad.gated && !counterOpen) return false
+        if (pad.kind == 9 && !station.unlocked) return false
+        return true
+    }
 
-    private fun atCounter(car: Car): Boolean =
-        abs(car.x - car.targetX) < 3f && car.targetX == carSpots[0]
-
-    private fun padActive(pad: Pad): Boolean = pad.kind != 9 || station.unlocked
+    private fun frontCustomer(): Customer? {
+        val cu = customers.firstOrNull { it.state == 0 }
+        if (cu != null && abs(cu.y - queueY0) < 3f && abs(cu.x - queueX) < 3f) return cu
+        return null
+    }
 
     private fun update(dt: Float) {
         val pit = popups.iterator()
@@ -396,9 +496,18 @@ class GameView(context: Context) : View(context) {
             q.y -= 70f * dt
             if (q.t > 1.1f) pit.remove()
         }
+        val sit = sparks.iterator()
+        while (sit.hasNext()) {
+            val s = sit.next()
+            s.life -= dt
+            s.vy += 700f * dt
+            s.x += s.vx * dt
+            s.y += s.vy * dt
+            if (s.life <= 0f) sit.remove()
+        }
         if (completed) {
             completeTimer += dt
-            updateCars(dt)
+            updateCustomers(dt)
             return
         }
         levelTime += dt
@@ -412,7 +521,7 @@ class GameView(context: Context) : View(context) {
             facing = if (mx > 0f) 1f else -1f
         }
         if (my != 0f) {
-            val ny = (py + my).coerceIn(470f, 1690f)
+            val ny = (py + my).coerceIn(350f, 2100f)
             if (!hitsSolid(px, ny)) py = ny
         }
 
@@ -442,6 +551,13 @@ class GameView(context: Context) : View(context) {
             } else {
                 station.progress = 0f
             }
+        }
+
+        // tutorial money pile
+        if (!pileTaken && moneyRect.contains(px, py)) {
+            pileTaken = true
+            wallet += pileAmount
+            popups.add(Popup(px, py - 120f, "+$" + pileAmount, k(0xFF2E9E3F)))
         }
 
         // pick up pizzas
@@ -474,36 +590,52 @@ class GameView(context: Context) : View(context) {
             stationTimer = 0.15f
         }
 
-        // serve the front car
+        // put pizzas on the counter
         dropTimer -= dt
-        val front = frontCar()
-        if (front != null && atCounter(front) && dropTimer <= 0f && dropZone.contains(px, py)) {
-            var did = false
-            if (front.recvTop < front.needTop && carriedTop > 0) {
+        if (counterOpen && dropTimer <= 0f && cntPlain + cntTop < 8 &&
+            (carriedPlain + carriedTop) > 0 && dropZone.contains(px, py)
+        ) {
+            if (carriedTop > 0) {
                 carriedTop--
-                front.recvTop++
-                did = true
-            } else if (front.recvPlain < front.needPlain) {
-                if (carriedPlain > 0) {
-                    carriedPlain--
-                    front.recvPlain++
-                    did = true
-                } else if (carriedTop > 0) {
-                    carriedTop--
-                    front.recvPlain++
-                    did = true
-                }
+                cntTop++
+            } else {
+                carriedPlain--
+                cntPlain++
             }
-            if (did) {
-                dropTimer = 0.18f
-                checkDone(front)
+            pizzasDelivered++
+            dropTimer = 0.15f
+        }
+
+        // collect cash from the register
+        if (cashPile > 0 && cashZone.contains(px, py)) collectCash(px, py - 120f)
+
+        // clean dirty tables
+        cleanTimer -= dt
+        if (cleanTimer <= 0f && carried() < capacity) {
+            for (t in tables) {
+                if (t.installed && t.state == 2 && !t.claimed && t.zone.contains(px, py)) {
+                    if (t.tip > 0) {
+                        wallet += t.tip
+                        earned += t.tip
+                        popups.add(Popup(t.cx, t.cy - 60f, "+$" + t.tip, k(0xFF2E9E3F)))
+                        t.tip = 0
+                    }
+                    t.state = 0
+                    carriedTrash++
+                    cleanTimer = 0.2f
+                    break
+                }
             }
         }
 
-        // collect cash
-        if (cashPile > 0 && cashZone.contains(px, py)) collectCash(px, py - 120f)
+        // throw trash away
+        binTimer -= dt
+        if (carriedTrash > 0 && binTimer <= 0f && binZone.contains(px, py)) {
+            carriedTrash--
+            binTimer = 0.12f
+        }
 
-        // pads (upgrades)
+        // pads (build + upgrades)
         for (pad in pads) {
             if (pad.level >= pad.maxLevel || !padActive(pad)) continue
             val inside = pad.rect.contains(px, py)
@@ -525,61 +657,167 @@ class GameView(context: Context) : View(context) {
 
         // staff
         for (s in staffList) {
-            if (s.isChef) updateChef(s, dt) else updateCashier(s, dt)
+            when (s.role) {
+                0 -> updateChef(s, dt)
+                1 -> updateCashier(s, dt)
+                else -> updateCleaner(s, dt)
+            }
         }
 
-        // spawn cars
-        spawnTimer -= dt
-        val active = cars.count { it.state != 2 }
-        if (spawnTimer <= 0f && active < 3 && served + active < cfg.goal) {
-            val n = if (spawned < 2) 1 else 1 + Random.nextInt(cfg.maxOrder)
-            var top = 0
-            if (station.unlocked) {
-                for (i in 0 until n) {
-                    if (Random.nextFloat() < cfg.toppedChance) top++
+        // customers take pizzas from the counter
+        takeTimer -= dt
+        val front = frontCustomer()
+        if (front != null && takeTimer <= 0f) {
+            var took = false
+            if (front.recvTop < front.needTop && cntTop > 0) {
+                cntTop--
+                front.recvTop++
+                took = true
+            } else if (front.recvPlain < front.needPlain) {
+                if (cntPlain > 0) {
+                    cntPlain--
+                    front.recvPlain++
+                    took = true
+                } else if (cntTop > 0) {
+                    cntTop--
+                    front.recvPlain++
+                    took = true
                 }
             }
-            cars.add(Car(-140f, n - top, top, carColors[Random.nextInt(carColors.size)]))
-            spawned++
-            spawnTimer = cfg.spawnMin + Random.nextFloat() * (cfg.spawnMax - cfg.spawnMin)
-        }
-        updateCars(dt)
-    }
-
-    private fun updateCars(dt: Float) {
-        var idx = 0
-        val cit = cars.iterator()
-        while (cit.hasNext()) {
-            val car = cit.next()
-            if (car.state == 2) {
-                car.x += 430f * dt
-                if (car.x > WW + 300f) cit.remove()
-            } else {
-                car.targetX = carSpots[min(idx, carSpots.size - 1)]
-                idx++
-                val d = car.targetX - car.x
-                val step = 330f * dt
-                car.x = if (abs(d) <= step) car.targetX else car.x + sign(d) * step
+            if (took) {
+                takeTimer = 0.3f
+                if (front.recvPlain >= front.needPlain && front.recvTop >= front.needTop) completeOrder(front)
             }
         }
+
+        // spawn customers
+        if (counterOpen) {
+            spawnTimer -= dt
+            val waiting = customers.count { it.state == 0 }
+            if (spawnTimer <= 0f && waiting < 4 && served + waiting < cfg.goal) {
+                val n = if (spawned < 2) 1 else 1 + Random.nextInt(cfg.maxOrder)
+                var top = 0
+                if (station.unlocked) {
+                    for (i in 0 until n) {
+                        if (Random.nextFloat() < cfg.toppedChance) top++
+                    }
+                }
+                customers.add(Customer(queueX, 2450f, shirts[Random.nextInt(shirts.size)], n - top, top))
+                spawned++
+                spawnTimer = cfg.spawnMin + Random.nextFloat() * (cfg.spawnMax - cfg.spawnMin)
+            }
+        }
+        updateCustomers(dt)
     }
 
-    private fun checkDone(car: Car) {
-        if (car.recvPlain >= car.needPlain && car.recvTop >= car.needTop) finishOrder(car)
-    }
-
-    private fun finishOrder(car: Car) {
-        car.state = 2
+    private fun completeOrder(cu: Customer) {
         served++
-        val tip = if (Random.nextInt(3) == 0) plainPrice() / 2 else 0
-        val pay = car.needPlain * plainPrice() + car.needTop * topPrice() + tip
-        cashPile += pay
-        popups.add(Popup(car.x, 120f, "+$" + pay, k(0xFFFFB300)))
+        val base = cu.needPlain * plainPrice() + cu.needTop * topPrice()
+        cashPile += base
+        cu.tip = (base * 0.3f).toInt()
+        cu.heart = 1.6f
+        popups.add(Popup(cu.x - 90f, cu.y - 120f, "+$" + base, k(0xFFFFB300)))
+        cu.state = 1
+        cu.idx = 0
+        var ti = -1
+        for (i in tables.indices) {
+            if (tables[i].installed && tables[i].state == 0) {
+                ti = i
+                break
+            }
+        }
+        if (ti >= 0) {
+            val t = tables[ti]
+            t.state = 1
+            cu.table = ti
+            cu.exiting = false
+            cu.carry = cu.needPlain + cu.needTop
+            cu.route = floatArrayOf(600f, 790f, 600f, t.gapY, t.chairX, t.gapY, t.chairX, t.cy)
+        } else {
+            cu.table = -1
+            cu.exiting = true
+            cu.carry = cu.needPlain + cu.needTop
+            cu.tip = 0
+            cu.route = floatArrayOf(790f, 790f, 790f, 2450f)
+        }
         if (served >= cfg.goal) {
             completed = true
             completeTimer = 0f
             onLevelComplete()
         }
+    }
+
+    private fun finishEating(cu: Customer) {
+        val t = tables[cu.table]
+        t.state = 2
+        t.tip = cu.tip
+        cu.heart = 1.4f
+        cu.carry = 0
+        cu.exiting = true
+        cu.state = 1
+        cu.idx = 0
+        cu.route = floatArrayOf(t.chairX, t.gapY, 790f, t.gapY, 790f, 2450f)
+        cu.table = -1
+    }
+
+    private fun updateCustomers(dt: Float) {
+        var qi = 0
+        val cit = customers.iterator()
+        while (cit.hasNext()) {
+            val cu = cit.next()
+            if (cu.heart > 0f) cu.heart -= dt
+            when (cu.state) {
+                0 -> {
+                    val ty = queueY0 + qi * 80f
+                    qi++
+                    val dx = queueX - cu.x
+                    val dy = ty - cu.y
+                    val dist = sqrt(dx * dx + dy * dy)
+                    val step = 300f * dt
+                    if (dist <= step) {
+                        cu.x = queueX
+                        cu.y = ty
+                    } else {
+                        cu.x += dx / dist * step
+                        cu.y += dy / dist * step
+                    }
+                }
+                1 -> {
+                    if (followCustomer(cu, dt)) {
+                        if (cu.exiting) {
+                            cit.remove()
+                        } else {
+                            cu.state = 2
+                            cu.timer = 5f
+                        }
+                    }
+                }
+                else -> {
+                    cu.timer -= dt
+                    if (cu.timer <= 0f) finishEating(cu)
+                }
+            }
+        }
+    }
+
+    private fun followCustomer(cu: Customer, dt: Float): Boolean {
+        if (cu.idx >= cu.route.size / 2) return true
+        val tx = cu.route[cu.idx * 2]
+        val ty = cu.route[cu.idx * 2 + 1]
+        val dx = tx - cu.x
+        val dy = ty - cu.y
+        val dist = sqrt(dx * dx + dy * dy)
+        val step = 290f * dt
+        if (dist <= step) {
+            cu.x = tx
+            cu.y = ty
+            cu.idx++
+        } else {
+            cu.x += dx / dist * step
+            cu.y += dy / dist * step
+            if (abs(dx) > 1f) cu.face = if (dx > 0f) 1f else -1f
+        }
+        return cu.idx >= cu.route.size / 2
     }
 
     private fun collectCash(x: Float, y: Float) {
@@ -591,7 +829,7 @@ class GameView(context: Context) : View(context) {
 
     private fun onLevelComplete() {
         collectIdle()
-        stars = if (levelTime < cfg.goal * 11f) 3 else if (levelTime < cfg.goal * 17f) 2 else 1
+        stars = if (levelTime < 60f + cfg.goal * 12f) 3 else if (levelTime < 90f + cfg.goal * 20f) 2 else 1
         val i = levelIndex
         if (stars > bestStars[i]) bestStars[i] = stars
         if (staffList.size > staffSaved[i]) staffSaved[i] = staffList.size
@@ -602,6 +840,8 @@ class GameView(context: Context) : View(context) {
     }
 
     private fun applyUpgrade(pad: Pad) {
+        toast = if (pad.kind == 11) "New table installed" else "Upgraded: " + pad.title
+        toastT = 1.8f
         when (pad.kind) {
             0 -> ovenInterval *= 0.75f
             1 -> capacity += 3
@@ -609,13 +849,32 @@ class GameView(context: Context) : View(context) {
             3 -> ovens[1].unlocked = true
             4 -> station.unlocked = true
             5 -> recipeLevel++
-            6 -> staffList.add(Staff(true, 585f, 610f))
-            7 -> staffList.add(Staff(false, 390f, 618f))
+            6 -> staffList.add(Staff(0, 800f, 545f))
+            7 -> staffList.add(Staff(1, 380f, 620f))
             8 -> staffSkill++
             9 -> stationInterval *= 0.75f
+            10 -> staffList.add(Staff(2, 470f, 625f))
+            11 -> installTable(pad.tag)
+            12 -> ovens[0].unlocked = true
+            13 -> {
+                counterOpen = true
+                spawnTimer = 1.5f
+            }
         }
-        toast = "Upgraded: " + pad.title
-        toastT = 1.8f
+    }
+
+    private fun installTable(i: Int) {
+        tables[i].installed = true
+        if (!doorOpen) {
+            doorOpen = true
+            toast = "The door is open!"
+            val cols = intArrayOf(k(0xFFFFEB3B), k(0xFF00E5FF), k(0xFFFF4081), k(0xFF76FF03), k(0xFFE040FB))
+            for (n in 0 until 45) {
+                val vx = (Random.nextFloat() - 0.5f) * 700f
+                val vy = -200f - Random.nextFloat() * 600f
+                sparks.add(Spark(820f, 2120f, vx, vy, cols[Random.nextInt(cols.size)]))
+            }
+        }
     }
 
     // ----------------------------------------------------------------- staff
@@ -649,11 +908,9 @@ class GameView(context: Context) : View(context) {
     }
 
     private fun updateChef(s: Staff, dt: Float) {
-        val front = frontCar()
-        val needsPlain = front != null && atCounter(front) && front.recvPlain < front.needPlain
         when (s.state) {
             0 -> {
-                if (needsPlain) {
+                if (counterOpen && cntPlain + cntTop < 5) {
                     var best = -1
                     for (i in ovens.indices) {
                         val o = ovens[i]
@@ -661,7 +918,8 @@ class GameView(context: Context) : View(context) {
                     }
                     if (best >= 0) {
                         s.ovenIdx = best
-                        startRoute(s, floatArrayOf(585f, 610f, 585f, 850f, ovens[best].zone.centerX(), 850f))
+                        val zx = ovens[best].zone.centerX()
+                        startRoute(s, floatArrayOf(800f, 485f, zx, 485f, zx, 400f))
                         s.state = 1
                     }
                 }
@@ -673,7 +931,8 @@ class GameView(context: Context) : View(context) {
                     o.stock -= take
                     s.cargo = take
                     if (s.cargo > 0) {
-                        startRoute(s, floatArrayOf(585f, 850f, 585f, 610f, dropZone.centerX(), dropZone.centerY()))
+                        val zx = o.zone.centerX()
+                        startRoute(s, floatArrayOf(zx, 485f, 800f, 485f, 800f, 545f))
                         s.state = 2
                     } else {
                         s.state = 0
@@ -688,11 +947,11 @@ class GameView(context: Context) : View(context) {
             }
             3 -> {
                 s.timer -= dt
-                if (s.cargo > 0 && needsPlain && s.timer <= 0f && front != null) {
+                if (s.cargo > 0 && s.timer <= 0f && cntPlain + cntTop < 8) {
                     s.cargo--
-                    front.recvPlain++
+                    cntPlain++
+                    pizzasDelivered++
                     s.timer = 0.25f
-                    checkDone(front)
                 }
                 if (s.cargo <= 0) s.state = 0
             }
@@ -707,12 +966,62 @@ class GameView(context: Context) : View(context) {
         }
     }
 
+    private fun updateCleaner(s: Staff, dt: Float) {
+        when (s.state) {
+            0 -> {
+                var idx = -1
+                for (i in tables.indices) {
+                    val t = tables[i]
+                    if (t.installed && t.state == 2 && !t.claimed) {
+                        idx = i
+                        break
+                    }
+                }
+                if (idx >= 0) {
+                    val t = tables[idx]
+                    t.claimed = true
+                    s.tableIdx = idx
+                    startRoute(s, floatArrayOf(470f, 790f, 600f, 790f, 600f, t.gapY, t.chairX, t.gapY, t.chairX, t.cy))
+                    s.state = 1
+                }
+            }
+            1 -> {
+                if (followRoute(s, dt)) {
+                    val t = tables[s.tableIdx]
+                    if (t.tip > 0) {
+                        wallet += t.tip
+                        earned += t.tip
+                        popups.add(Popup(t.cx, t.cy - 60f, "+$" + t.tip, k(0xFF2E9E3F)))
+                        t.tip = 0
+                    }
+                    t.state = 0
+                    t.claimed = false
+                    s.cargo = 1
+                    startRoute(s, floatArrayOf(t.chairX, t.gapY, 600f, t.gapY, 600f, 790f, 470f, 790f, 470f, 625f))
+                    s.state = 2
+                }
+            }
+            2 -> {
+                if (followRoute(s, dt)) {
+                    s.cargo = 0
+                    s.state = 0
+                }
+            }
+        }
+    }
+
     // --------------------------------------------------------------- helpers
     private fun hitsSolid(x: Float, y: Float): Boolean {
         for (o in ovens) {
-            if (hitsRect(x, y, o.rect)) return true
+            if (o.unlocked && hitsRect(x, y, o.rect)) return true
         }
-        return hitsRect(x, y, station.rect)
+        if (station.unlocked && hitsRect(x, y, station.rect)) return true
+        if (counterOpen && hitsRect(x, y, counterRect)) return true
+        if (hitsRect(x, y, binRect)) return true
+        for (t in tables) {
+            if (t.installed && hitsRect(x, y, t.rect)) return true
+        }
+        return false
     }
 
     private fun hitsRect(x: Float, y: Float, r: RectF): Boolean {
@@ -723,22 +1032,78 @@ class GameView(context: Context) : View(context) {
         return dx * dx + dy * dy < 28f * 28f
     }
 
-    private fun hintTarget(): RectF? {
-        val front = frontCar()
-        if (carried() > 0 && front != null) return dropZone
-        if (cashPile > 0) return cashZone
-        if (carried() < capacity) {
-            var best: Oven? = null
-            for (o in ovens) {
-                if (o.unlocked && (best == null || o.stock > best.stock)) best = o
-            }
-            return best?.zone
+    private fun bestOvenZone(): RectF? {
+        var best: Oven? = null
+        for (o in ovens) {
+            if (o.unlocked && (best == null || o.stock > best.stock)) best = o
         }
-        return null
+        return best?.zone
+    }
+
+    private fun setTask(title: String, cur: Int, max: Int, icon: Int, target: RectF?) {
+        taskTitle = title
+        taskCur = cur
+        taskMax = max
+        taskIcon = icon
+        taskTarget = target
+    }
+
+    private fun computeTask() {
+        if (!pileTaken) {
+            setTask("Earning money", 0, 1, 0, moneyRect)
+            return
+        }
+        val installed = tables.count { it.installed }
+        if (installed < 2) {
+            var tp: RectF? = null
+            for (pd in pads) {
+                if (pd.kind == 11 && pd.level == 0) {
+                    tp = pd.rect
+                    break
+                }
+            }
+            setTask("Install a table", installed, 2, 1, tp)
+            return
+        }
+        if (!ovens[0].unlocked) {
+            setTask("Install a pizza machine", 0, 1, 2, ovens[0].zone)
+            return
+        }
+        if (!counterOpen) {
+            setTask("Open the counter", 0, 1, 3, counterRect)
+            return
+        }
+        if (pizzasDelivered < 2) {
+            val tgt = if (carriedPlain + carriedTop > 0) dropZone else bestOvenZone()
+            setTask("Move to pizza counter", pizzasDelivered, 2, 4, tgt)
+            return
+        }
+        if (served < cfg.goal) {
+            var tgt: RectF? = null
+            if (carriedPlain + carriedTop > 0 && cntPlain + cntTop < 8) {
+                tgt = dropZone
+            } else if (cashPile > 0) {
+                tgt = cashZone
+            } else if (carriedTrash > 0) {
+                tgt = binZone
+            } else {
+                for (t in tables) {
+                    if (tgt == null && t.installed && t.state == 2 && !t.claimed && carried() < capacity) tgt = t.zone
+                }
+                if (tgt == null && carried() < capacity) tgt = bestOvenZone()
+            }
+            setTask("Serve customers", served, cfg.goal, 5, tgt)
+            return
+        }
+        setTask("Level complete!", cfg.goal, cfg.goal, 5, null)
     }
 
     // ----------------------------------------------------------------- input
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (screen == 2) {
+            if (e.actionMasked == MotionEvent.ACTION_UP) screen = 0
+            return true
+        }
         if (screen == 0) {
             if (e.actionMasked == MotionEvent.ACTION_UP) menuTap(e.x, e.y)
             return true
@@ -856,17 +1221,26 @@ class GameView(context: Context) : View(context) {
         time += dt
         if (toastT > 0f) toastT -= dt
 
-        if (screen == 0) {
+        if (screen == 2) {
+            introT += dt
+            if (introT >= 5.4f) screen = 0
+            drawIntro(canvas)
+        } else if (screen == 0) {
             drawMenu(canvas)
         } else {
             update(dt)
+            computeTask()
+            val viewH = (height - hudH) / sc
+            val target = (py - viewH * 0.5f).coerceIn(0f, max(0f, WH - viewH))
+            camTop += (target - camTop) * min(1f, dt * 6f)
             canvas.drawColor(cfg.grass)
             canvas.save()
-            canvas.translate(ox, oy)
+            canvas.translate(0f, hudH - camTop * sc)
             canvas.scale(sc, sc)
             drawWorld(canvas)
             canvas.restore()
             drawHud(canvas)
+            drawCompass(canvas)
             if (completed && completeTimer > 1.4f) drawComplete(canvas)
         }
         drawToast(canvas)
@@ -897,6 +1271,11 @@ class GameView(context: Context) : View(context) {
         c.drawText(s, x, y, p)
     }
 
+    private fun fade(color: Int, a: Float): Int {
+        val al = ((color ushr 24) * a.coerceIn(0f, 1f)).toInt()
+        return (color and 0x00FFFFFF) or (al shl 24)
+    }
+
     private fun drawPizza(c: Canvas, x: Float, y: Float, r: Float, topped: Boolean) {
         circle(c, x, y, r, if (topped) k(0xFFB8741F) else k(0xFFD9923A))
         circle(c, x, y, r * 0.86f, k(0xFFD6422C))
@@ -920,361 +1299,6 @@ class GameView(context: Context) : View(context) {
         circle(c, x + 18f, y + 4f, 28f, k(0xFF45A556))
     }
 
-    private fun drawLock(c: Canvas, cx: Float, cy: Float) {
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 8f
-        p.color = k(0xFFFFFFFF)
-        tmp.set(cx - 16f, cy - 44f, cx + 16f, cy - 8f)
-        c.drawArc(tmp, 180f, 180f, false, p)
-        rr(c, cx - 24f, cy - 20f, cx + 24f, cy + 20f, 6f, k(0xFFFFFFFF))
-    }
-
-    private fun drawWorld(c: Canvas) {
-        for (tx in floatArrayOf(60f, 250f, 470f, 700f, 930f)) drawTree(c, tx, 40f)
-
-        // road
-        p.style = Paint.Style.FILL
-        p.color = k(0xFF4A4F57)
-        c.drawRect(-3000f, 140f, 4000f, 340f, p)
-        p.color = k(0xFF3A3E45)
-        c.drawRect(-3000f, 140f, 4000f, 150f, p)
-        c.drawRect(-3000f, 330f, 4000f, 340f, p)
-        dashP.color = k(0xAAFFFFFF)
-        c.drawLine(-500f, 240f, 1500f, 240f, dashP)
-
-        // shop floor
-        for (i in 0 until 12) {
-            for (j in 0 until 17) {
-                p.style = Paint.Style.FILL
-                p.color = if ((i + j) % 2 == 0) cfg.floorA else cfg.floorB
-                c.drawRect(20f + i * 80f, 352f + j * 80f, 20f + (i + 1) * 80f, 352f + (j + 1) * 80f, p)
-            }
-        }
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 12f
-        p.color = k(0xFF8D5A2B)
-        c.drawRect(20f, 352f, 980f, 1712f, p)
-
-        // awning + counter
-        for (i in 0 until 10) {
-            p.style = Paint.Style.FILL
-            p.color = if (i % 2 == 0) k(0xFFE53935) else k(0xFFFFFFFF)
-            c.drawRect(520f + i * 42f, 322f, 520f + (i + 1) * 42f, 350f, p)
-        }
-        rr(c, counterRect.left, counterRect.top, counterRect.right, counterRect.bottom, 14f, k(0xFF9C5B2E))
-        rr(c, counterRect.left, counterRect.top, counterRect.right, counterRect.top + 24f, 14f, k(0xFFC98B4B))
-        text(c, "DRIVE-THRU", counterRect.centerX(), 413f, 30f, k(0xFFFFFFFF))
-
-        // drop zone
-        rr(c, dropZone.left, dropZone.top, dropZone.right, dropZone.bottom, 18f, k(0x55FFD54F))
-        dashP.color = k(0xFFFF9800)
-        c.drawRoundRect(dropZone, 18f, 18f, dashP)
-        drawPizza(c, dropZone.centerX(), dropZone.centerY(), 36f, false)
-
-        // cash zone
-        rr(c, cashZone.left, cashZone.top, cashZone.right, cashZone.bottom, 18f, k(0x5566BB6A))
-        dashP.color = k(0xFF2E9E3F)
-        c.drawRoundRect(cashZone, 18f, 18f, dashP)
-        if (cashPile <= 0) {
-            text(c, "$", cashZone.centerX(), cashZone.centerY() + 22f, 70f, k(0x882E9E3F))
-        } else {
-            val n = min(10, 1 + cashPile / 10)
-            for (i in 0 until n) {
-                val by = cashZone.bottom - 34f - i * 8f
-                rr(c, cashZone.centerX() - 45f, by - 24f, cashZone.centerX() + 45f, by, 6f, k(0xFF43A047))
-                rr(c, cashZone.centerX() - 30f, by - 18f, cashZone.centerX() + 30f, by - 6f, 4f, k(0xFF66BB6A))
-            }
-            text(c, "$" + cashPile, cashZone.centerX(), cashZone.top + 26f, 30f, k(0xFF1B5E20))
-        }
-
-        // ovens + pickup zones
-        for (o in ovens) {
-            drawOven(c, o)
-            if (o.unlocked) {
-                rr(c, o.zone.left, o.zone.top, o.zone.right, o.zone.bottom, 18f, k(0x55FFB74D))
-                dashP.color = k(0xFFFF9800)
-                c.drawRoundRect(o.zone, 18f, 18f, dashP)
-                for (i in 0 until o.stock) {
-                    val gx = o.zone.left + 32f + (i % 5) * 39f
-                    val gy = o.zone.top + 40f + (i / 5) * 46f
-                    drawPizza(c, gx, gy, 17f, false)
-                }
-            }
-        }
-
-        drawStation(c)
-
-        // upgrade pads
-        for (pad in pads) drawPad(c, pad)
-
-        // cars
-        for (car in cars) drawCar(c, car)
-
-        // staff
-        for (s in staffList) {
-            if (s.isChef) {
-                drawPerson(c, s.x, s.y, s.facing, k(0xFFFFFFFF), k(0xFFF5F5F5), s.cargo, 0, false)
-            } else {
-                drawPerson(c, s.x, s.y, s.facing, k(0xFF43A047), k(0xFF2E7D32), 0, 0, false)
-            }
-        }
-
-        drawPerson(c, px, py, facing, k(0xFF3D7BEA), k(0xFFE53935), carriedPlain, carriedTop, carried() >= capacity)
-        drawHint(c)
-
-        // popups
-        for (q in popups) {
-            val a = ((1f - q.t / 1.1f).coerceIn(0f, 1f) * 255f).toInt()
-            text(c, q.text, q.x, q.y, 44f, (q.color and 0x00FFFFFF) or (a shl 24))
-        }
-    }
-
-    private fun drawOven(c: Canvas, o: Oven) {
-        val r = o.rect
-        rr(c, r.left, r.top, r.right, r.bottom, 22f, if (o.unlocked) k(0xFF5B5F6B) else k(0xFF9AA0AB))
-        rr(c, r.left + 10f, r.top + 10f, r.right - 10f, r.top + 50f, 14f, if (o.unlocked) k(0xFF7A7F8C) else k(0xFFB0B5BF))
-        if (o.unlocked) {
-            val glow = if (o.stock < ovenMax) k(0xFFFFA63D) else k(0xFF8A8F99)
-            rr(c, r.left + 30f, r.top + 62f, r.right - 30f, r.bottom - 14f, 16f, glow)
-            if (o.stock < ovenMax) drawPizza(c, r.centerX(), r.top + 100f, 8f + 22f * o.progress, false)
-            rr(c, r.left + 20f, r.top - 24f, r.right - 20f, r.top - 8f, 8f, k(0xFF37393F))
-            if (o.progress > 0.02f) {
-                rr(c, r.left + 20f, r.top - 24f, r.left + 20f + (r.width() - 40f) * o.progress, r.top - 8f, 8f, k(0xFF66BB6A))
-            }
-        } else {
-            rr(c, r.left + 30f, r.top + 62f, r.right - 30f, r.bottom - 14f, 16f, k(0xFF7C818C))
-            drawLock(c, r.centerX(), r.top + 105f)
-        }
-    }
-
-    private fun drawStation(c: Canvas) {
-        val s = station
-        val r = s.rect
-        val on = s.unlocked
-        rr(c, r.left, r.top, r.right, r.bottom, 22f, if (on) k(0xFF8D6E63) else k(0xFFB0A8A3))
-        rr(c, r.left + 10f, r.top + 10f, r.right - 10f, r.top + 50f, 14f, if (on) k(0xFFA1887F) else k(0xFFC4BDB8))
-        if (!on) {
-            drawLock(c, r.centerX(), r.top + 105f)
-            return
-        }
-        text(c, "TOPPINGS", r.centerX(), r.top + 40f, 26f, k(0xFFFFFFFF))
-        val bx = floatArrayOf(r.left + 70f, r.centerX(), r.right - 70f)
-        val bc = intArrayOf(k(0xFFC0392B), k(0xFFF1E6D6), k(0xFF3E9B4F))
-        for (i in 0 until 3) {
-            circle(c, bx[i], r.top + 100f, 30f, k(0xFF5D4037))
-            circle(c, bx[i], r.top + 100f, 22f, bc[i])
-        }
-        // progress bar
-        rr(c, r.left + 20f, r.top - 24f, r.right - 20f, r.top - 8f, 8f, k(0xFF37393F))
-        if (s.progress > 0.02f) {
-            rr(c, r.left + 20f, r.top - 24f, r.left + 20f + (r.width() - 40f) * s.progress, r.top - 8f, 8f, k(0xFF66BB6A))
-        }
-        // input zone
-        val z = s.inZone
-        rr(c, z.left, z.top, z.right, z.bottom, 18f, k(0x5590CAF9))
-        dashP.color = k(0xFF1E88E5)
-        c.drawRoundRect(z, 18f, 18f, dashP)
-        drawPizza(c, z.left + 42f, z.centerY(), 24f, false)
-        text(c, "x" + s.queue, z.centerX() + 34f, z.centerY() + 12f, 36f, k(0xFF0D47A1))
-        // output zone
-        val o = s.outZone
-        rr(c, o.left, o.top, o.right, o.bottom, 18f, k(0x55FFB74D))
-        dashP.color = k(0xFFFF9800)
-        c.drawRoundRect(o, 18f, 18f, dashP)
-        for (i in 0 until s.stock) {
-            drawPizza(c, o.left + 26f + (i % 4) * 33f, o.top + 36f + (i / 4) * 48f, 14f, true)
-        }
-    }
-
-    private fun drawPad(c: Canvas, pad: Pad) {
-        if (!padActive(pad)) return
-        val r = pad.rect
-        if (pad.level >= pad.maxLevel) {
-            if (pad.kind == 3 || pad.kind == 4) return
-            rr(c, r.left, r.top, r.right, r.bottom, 20f, k(0x66FFFFFF))
-            text(c, pad.title, r.centerX(), r.top + 40f, 28f, k(0xFF6D6D6D))
-            text(c, "MAX", r.centerX(), r.centerY() + 22f, 50f, k(0xFF43A047))
-            return
-        }
-        val cost = pad.cost()
-        rr(c, r.left, r.top, r.right, r.bottom, 20f, k(0xCCFFFFFF))
-        val frac = pad.paid.toFloat() / cost
-        if (frac > 0f) {
-            p.style = Paint.Style.FILL
-            p.color = k(0x8844C767)
-            val h = r.height() - 8f
-            c.drawRect(r.left + 4f, r.bottom - 4f - h * frac, r.right - 4f, r.bottom - 4f, p)
-        }
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 6f
-        p.color = k(0xFF1E88E5)
-        c.drawRoundRect(r, 20f, 20f, p)
-        text(c, pad.title, r.centerX(), r.top + 38f, 28f, k(0xFF37474F))
-        text(c, "$" + (cost - pad.paid), r.centerX(), r.centerY() + 22f, 52f, k(0xFFEF6C00))
-        if (pad.maxLevel > 1) {
-            for (i in 0 until pad.maxLevel) {
-                val dx = r.centerX() + (i - (pad.maxLevel - 1) / 2f) * 34f
-                circle(c, dx, r.bottom - 20f, 9f, if (i < pad.level) k(0xFF43A047) else k(0xFFB0BEC5))
-            }
-        }
-    }
-
-    private fun drawCar(c: Canvas, car: Car) {
-        val x = car.x
-        val y = 240f
-        p.style = Paint.Style.FILL
-        p.color = k(0x33000000)
-        c.drawOval(x - 105f, y + 50f, x + 105f, y + 72f, p)
-        rr(c, x - 58f, y - 74f, x + 46f, y - 20f, 20f, car.color)
-        rr(c, x - 46f, y - 64f, x + 34f, y - 24f, 12f, k(0xFFBFE6FF))
-        circle(c, x - 6f, y - 44f, 13f, k(0xFFFFCF9E))
-        rr(c, x - 100f, y - 38f, x + 100f, y + 40f, 24f, car.color)
-        rr(c, x - 100f, y + 14f, x + 100f, y + 40f, 12f, k(0x22000000))
-        circle(c, x + 90f, y - 6f, 9f, k(0xFFFFF176))
-        circle(c, x - 90f, y - 6f, 8f, k(0xFFFFEB3B))
-        for (wx in floatArrayOf(x - 58f, x + 58f)) {
-            circle(c, wx, y + 42f, 22f, k(0xFF2B2B2B))
-            circle(c, wx, y + 42f, 9f, k(0xFFBDBDBD))
-        }
-        val rp = car.needPlain - car.recvPlain
-        val rt = car.needTop - car.recvTop
-        if (car.state != 2 && (rp > 0 || rt > 0)) {
-            val both = rp > 0 && rt > 0
-            val half = if (both) 92f else 52f
-            rr(c, x - half, 62f, x + half, 124f, 20f, k(0xFFFFFFFF))
-            path.reset()
-            path.moveTo(x - 10f, 124f)
-            path.lineTo(x + 10f, 124f)
-            path.lineTo(x, 138f)
-            path.close()
-            p.style = Paint.Style.FILL
-            p.color = k(0xFFFFFFFF)
-            c.drawPath(path, p)
-            if (both) {
-                drawPizza(c, x - 66f, 93f, 18f, false)
-                text(c, "x" + rp, x - 34f, 105f, 32f, k(0xFF3E2723))
-                drawPizza(c, x + 20f, 93f, 18f, true)
-                text(c, "x" + rt, x + 56f, 105f, 32f, k(0xFF3E2723))
-            } else if (rp > 0) {
-                drawPizza(c, x - 20f, 93f, 20f, false)
-                text(c, "x" + rp, x + 22f, 106f, 36f, k(0xFF3E2723))
-            } else {
-                drawPizza(c, x - 20f, 93f, 20f, true)
-                text(c, "x" + rt, x + 22f, 106f, 36f, k(0xFF3E2723))
-            }
-        }
-    }
-
-    private fun drawPerson(
-        c: Canvas, x: Float, y: Float, face: Float, shirt: Int, hat: Int,
-        plain: Int, top: Int, maxLabel: Boolean
-    ) {
-        p.style = Paint.Style.FILL
-        p.color = k(0x33000000)
-        c.drawOval(x - 30f, y + 6f, x + 30f, y + 26f, p)
-        val pants = k(0xFF2B3A67)
-        rr(c, x - 20f, y - 4f, x - 4f, y + 20f, 6f, pants)
-        rr(c, x + 4f, y - 4f, x + 20f, y + 20f, 6f, pants)
-        rr(c, x - 26f, y - 46f, x + 26f, y + 4f, 16f, shirt)
-        rr(c, x - 14f, y - 30f, x + 14f, y + 4f, 8f, k(0x33FFFFFF))
-        circle(c, x, y - 62f, 22f, k(0xFFFFCF9E))
-        p.style = Paint.Style.FILL
-        p.color = hat
-        tmp.set(x - 24f, y - 88f, x + 24f, y - 40f)
-        c.drawArc(tmp, 180f, 180f, true, p)
-        val bl = if (face > 0f) x + 2f else x - 32f
-        rr(c, bl, y - 68f, bl + 30f, y - 60f, 4f, hat)
-        val ex = x + face * 8f
-        circle(c, ex - 5f, y - 56f, 2.8f, k(0xFF3E2723))
-        circle(c, ex + 7f, y - 56f, 2.8f, k(0xFF3E2723))
-        val total = plain + top
-        for (i in 0 until total) {
-            val bottom = y - 92f - i * 15f
-            rr(c, x - 30f, bottom - 14f, x + 30f, bottom, 5f, if (i % 2 == 0) k(0xFFF1E4C8) else k(0xFFE3CDA0))
-            rr(c, x - 30f, bottom - 14f, x + 30f, bottom - 10f, 3f, if (i >= plain) k(0xFF43A047) else k(0xFFE53935))
-        }
-        if (maxLabel) {
-            text(c, "MAX", x, y - 92f - total * 15f - 10f, 30f, k(0xFFFF6A00))
-        }
-    }
-
-    private fun drawHint(c: Canvas) {
-        if (served >= 4 || completed) return
-        val t = hintTarget() ?: return
-        val bx = t.centerX()
-        val by = t.top - 26f - abs(sin(time * 5f)) * 18f
-        path.reset()
-        path.moveTo(bx - 24f, by - 38f)
-        path.lineTo(bx + 24f, by - 38f)
-        path.lineTo(bx, by)
-        path.close()
-        p.style = Paint.Style.FILL
-        p.color = k(0xFFFF9800)
-        c.drawPath(path, p)
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 5f
-        p.color = k(0xFFFFFFFF)
-        c.drawPath(path, p)
-    }
-
-    // ------------------------------------------------------------------- hud
-    private fun drawHud(c: Canvas) {
-        val d = density
-        val top = 30f * d
-        val w = width.toFloat()
-
-        // wallet
-        val ww = 124f * d
-        rr(c, 14f * d, top, 14f * d + ww, top + 44f * d, 22f * d, k(0xAA000000))
-        circle(c, 14f * d + 24f * d, top + 22f * d, 15f * d, k(0xFFFFC107))
-        text(c, "$", 14f * d + 24f * d, top + 29f * d, 20f * d, k(0xFF7A5200))
-        text(c, wallet.toString(), 14f * d + 46f * d, top + 30f * d, 20f * d, k(0xFFFFFFFF), Paint.Align.LEFT)
-
-        // goal
-        val gw = 160f * d
-        val gl = w - 14f * d - gw
-        rr(c, gl, top, w - 14f * d, top + 44f * d, 22f * d, k(0xAA000000))
-        text(
-            c, "Level " + cfg.number + "   " + served + "/" + cfg.goal,
-            gl + 16f * d, top + 19f * d, 13f * d, k(0xFFFFFFFF), Paint.Align.LEFT
-        )
-        val bl = gl + 16f * d
-        val br = w - 14f * d - 16f * d
-        rr(c, bl, top + 26f * d, br, top + 36f * d, 5f * d, k(0xFF424242))
-        val f = (served.toFloat() / cfg.goal).coerceIn(0f, 1f)
-        if (f > 0f) rr(c, bl, top + 26f * d, bl + (br - bl) * f, top + 36f * d, 5f * d, k(0xFF66BB6A))
-
-        // menu button
-        val mcx = (14f * d + ww + gl) / 2f
-        val mcy = top + 22f * d
-        menuBtn.set(mcx - 22f * d, mcy - 22f * d, mcx + 22f * d, mcy + 22f * d)
-        circle(c, mcx, mcy, 17f * d, k(0xAA000000))
-        rr(c, mcx - 7f * d, mcy - 8f * d, mcx - 2f * d, mcy + 8f * d, 2f * d, k(0xFFFFFFFF))
-        rr(c, mcx + 2f * d, mcy - 8f * d, mcx + 7f * d, mcy + 8f * d, 2f * d, k(0xFFFFFFFF))
-
-        // joystick
-        if (joyActive && !completed) {
-            circle(c, joyBaseX, joyBaseY, 60f * d, k(0x33FFFFFF))
-            p.style = Paint.Style.STROKE
-            p.strokeWidth = 3f * d
-            p.color = k(0x88FFFFFF)
-            c.drawCircle(joyBaseX, joyBaseY, 60f * d, p)
-            circle(c, joyKnobX, joyKnobY, 26f * d, k(0x99FFFFFF))
-        }
-    }
-
-    private fun drawToast(c: Canvas) {
-        if (toastT <= 0f || toast.isEmpty()) return
-        val d = density
-        p.textSize = 16f * d
-        p.typeface = Typeface.DEFAULT_BOLD
-        val tw = p.measureText(toast)
-        val cx = width / 2f
-        val cy = height * 0.88f
-        rr(c, cx - tw / 2f - 18f * d, cy - 22f * d, cx + tw / 2f + 18f * d, cy + 14f * d, 18f * d, k(0xCC000000))
-        text(c, toast, cx, cy, 16f * d, k(0xFFFFFFFF))
-    }
-
     private fun drawStar(c: Canvas, cx: Float, cy: Float, r: Float, color: Int) {
         path.reset()
         for (i in 0 until 10) {
@@ -1288,6 +1312,559 @@ class GameView(context: Context) : View(context) {
         p.style = Paint.Style.FILL
         p.color = color
         c.drawPath(path, p)
+    }
+
+    private fun drawWorld(c: Canvas) {
+        for (tx in floatArrayOf(60f, 250f, 470f, 700f, 930f)) drawTree(c, tx, 40f)
+
+        // plaza + road
+        p.style = Paint.Style.FILL
+        p.color = k(0xFFA7CFC7)
+        c.drawRect(-3000f, 2150f, 4000f, 2500f, p)
+        p.color = k(0xFFDCD2CC)
+        c.drawRect(-3000f, 2360f, 4000f, 2372f, p)
+        p.color = k(0xFF3A3638)
+        c.drawRect(-3000f, 2372f, 4000f, 2500f, p)
+
+        // shop floor
+        for (j in 0 until 25) {
+            val y0 = 150f + j * 80f
+            val dining = y0 >= 700f
+            for (i in 0 until 12) {
+                p.style = Paint.Style.FILL
+                p.color = if ((i + j) % 2 == 0) {
+                    if (dining) cfg.diningA else cfg.floorA
+                } else {
+                    if (dining) cfg.diningB else cfg.floorB
+                }
+                c.drawRect(20f + i * 80f, y0, 20f + (i + 1) * 80f, y0 + 80f, p)
+            }
+        }
+        // back wall with windows
+        p.style = Paint.Style.FILL
+        p.color = k(0xFFE7EDF2)
+        c.drawRect(20f, 150f, 980f, 190f, p)
+        for (wx in floatArrayOf(110f, 400f, 690f)) {
+            rr(c, wx, 158f, wx + 150f, 186f, 6f, k(0xFF2F63D6))
+            rr(c, wx + 6f, 162f, wx + 144f, 182f, 4f, k(0xFF9ED58A))
+        }
+        // wall trim
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 14f
+        p.color = k(0xFF2F63D6)
+        c.drawRect(20f, 150f, 980f, 2150f, p)
+
+        drawDoor(c)
+
+        // tutorial money pile
+        if (!pileTaken) {
+            for (i in 0 until 8) {
+                val by = moneyRect.bottom - 12f - i * 10f
+                rr(c, moneyRect.left + 10f, by - 34f, moneyRect.right - 10f, by, 8f, k(0xFF43A047))
+                rr(c, moneyRect.left + 26f, by - 26f, moneyRect.right - 26f, by - 8f, 5f, k(0xFF76D275))
+            }
+            text(c, "$" + pileAmount, moneyRect.centerX(), moneyRect.top - 8f, 40f, k(0xFF1B5E20))
+        }
+
+        // cash register zone
+        rr(c, cashZone.left, cashZone.top, cashZone.right, cashZone.bottom, 18f, k(0x5566BB6A))
+        dashP.color = k(0xFF2E9E3F)
+        c.drawRoundRect(cashZone, 18f, 18f, dashP)
+        if (cashPile <= 0) {
+            text(c, "$", cashZone.centerX(), cashZone.centerY() + 22f, 70f, k(0x882E9E3F))
+        } else {
+            val n = min(10, 1 + cashPile / 10)
+            for (i in 0 until n) {
+                val by = cashZone.bottom - 24f - i * 6f
+                rr(c, cashZone.centerX() - 45f, by - 24f, cashZone.centerX() + 45f, by, 6f, k(0xFF43A047))
+                rr(c, cashZone.centerX() - 30f, by - 18f, cashZone.centerX() + 30f, by - 6f, 4f, k(0xFF66BB6A))
+            }
+            text(c, "$" + cashPile, cashZone.centerX(), cashZone.top + 24f, 28f, k(0xFF1B5E20))
+        }
+
+        // trash bin
+        rr(c, binRect.left, binRect.top + 14f, binRect.right, binRect.bottom, 8f, k(0xFF2F63D6))
+        rr(c, binRect.left - 6f, binRect.top, binRect.right + 6f, binRect.top + 24f, 8f, k(0xFFE53935))
+        text(c, "TRASH", binRect.centerX(), binRect.top + 18f, 16f, k(0xFFFFFFFF))
+        dashP.color = k(0xFF1E88E5)
+        c.drawRoundRect(binZone, 18f, 18f, dashP)
+
+        // counter (after it is opened)
+        if (counterOpen) drawCounter(c)
+
+        // ovens + pickup zones
+        for (o in ovens) {
+            if (!o.unlocked) continue
+            drawOven(c, o)
+            rr(c, o.zone.left, o.zone.top, o.zone.right, o.zone.bottom, 18f, k(0x55FFB74D))
+            dashP.color = k(0xFFFF9800)
+            c.drawRoundRect(o.zone, 18f, 18f, dashP)
+            for (i in 0 until o.stock) {
+                val gx = o.zone.left + 32f + (i % 5) * 39f
+                val gy = o.zone.top + 40f + (i / 5) * 46f
+                drawPizza(c, gx, gy, 17f, false)
+            }
+        }
+        if (station.unlocked) drawStation(c)
+
+        // pads
+        for (pad in pads) drawPad(c, pad)
+
+        // tables
+        for (t in tables) {
+            if (t.installed) drawTable(c, t)
+        }
+
+        // customers + staff
+        for (cu in customers) drawCustomer(c, cu)
+        for (s in staffList) {
+            when (s.role) {
+                0 -> drawPerson(c, s.x, s.y, s.facing, k(0xFFFFFFFF), k(0xFFF5F5F5), k(0xFFFFCF9E), s.cargo, 0, 0, false)
+                1 -> drawPerson(c, s.x, s.y, s.facing, k(0xFF43A047), k(0xFF2E7D32), k(0xFFFFCF9E), 0, 0, 0, false)
+                else -> drawPerson(c, s.x, s.y, s.facing, k(0xFF7E57C2), k(0xFF5E35B1), k(0xFFFFCF9E), 0, 0, s.cargo, false)
+            }
+        }
+
+        drawGuide(c)
+        drawPerson(
+            c, px, py, facing, k(0xFF3D7BEA), k(0xFFE53935), k(0xFFFFCF9E),
+            carriedPlain, carriedTop, carriedTrash, carried() >= capacity
+        )
+
+        // popups + confetti
+        for (q in popups) {
+            val a = ((1f - q.t / 1.1f).coerceIn(0f, 1f) * 255f).toInt()
+            text(c, q.text, q.x, q.y, 44f, (q.color and 0x00FFFFFF) or (a shl 24))
+        }
+        for (s in sparks) {
+            p.style = Paint.Style.FILL
+            p.color = s.color
+            c.drawRect(s.x - 6f, s.y - 4f, s.x + 6f, s.y + 4f, p)
+        }
+    }
+
+    private fun drawDoor(c: Canvas) {
+        p.style = Paint.Style.FILL
+        p.color = k(0xFFA7CFC7)
+        c.drawRect(742f, 2140f, 898f, 2160f, p)
+        rr(c, 728f, 2110f, 748f, 2170f, 6f, k(0xFF2F63D6))
+        rr(c, 892f, 2110f, 912f, 2170f, 6f, k(0xFF2F63D6))
+        for (i in 0 until 8) {
+            p.style = Paint.Style.FILL
+            p.color = if (i % 2 == 0) k(0xFFE53935) else k(0xFFFFFFFF)
+            c.drawRect(740f + i * 20f, 2170f, 760f + i * 20f, 2205f, p)
+        }
+        text(c, if (doorOpen) "OPEN" else "CLOSED", 820f, 2250f, 30f, if (doorOpen) k(0xFF2E7D32) else k(0xFF757575))
+        for (bx in floatArrayOf(690f, 950f)) {
+            rr(c, bx - 10f, 2190f, bx + 10f, 2240f, 8f, k(0xFF2B2F42))
+            rr(c, bx - 10f, 2205f, bx + 10f, 2213f, 2f, k(0xFFFFA000))
+        }
+    }
+
+    private fun drawCounter(c: Canvas) {
+        rr(c, counterRect.left, counterRect.top, counterRect.right, counterRect.bottom, 14f, k(0xFFB0B8C4))
+        rr(c, counterRect.left, counterRect.top, counterRect.right, counterRect.bottom - 14f, 14f, k(0xFFE8472F))
+        // register
+        rr(c, counterRect.left + 14f, counterRect.top + 10f, counterRect.left + 80f, counterRect.top + 56f, 8f, k(0xFF2F63D6))
+        rr(c, counterRect.left + 24f, counterRect.top + 4f, counterRect.left + 70f, counterRect.top + 30f, 5f, k(0xFF212121))
+        // pizzas waiting on the counter
+        val n = cntPlain + cntTop
+        for (i in 0 until n) {
+            drawPizza(c, counterRect.left + 110f + i * 44f, counterRect.top + 38f, 18f, i < cntTop)
+        }
+    }
+
+    private fun drawOven(c: Canvas, o: Oven) {
+        val r = o.rect
+        rr(c, r.left, r.top, r.right, r.bottom, 22f, k(0xFF5B5F6B))
+        rr(c, r.left + 10f, r.top + 10f, r.right - 10f, r.top + 50f, 14f, k(0xFFE8472F))
+        val glow = if (o.stock < ovenMax) k(0xFFFFA63D) else k(0xFF8A8F99)
+        rr(c, r.left + 30f, r.top + 62f, r.right - 30f, r.bottom - 14f, 16f, glow)
+        if (o.stock < ovenMax) drawPizza(c, r.centerX(), r.top + 100f, 8f + 22f * o.progress, false)
+        rr(c, r.left + 20f, r.bottom + 6f, r.right - 20f, r.bottom + 20f, 8f, k(0xFF37393F))
+        if (o.progress > 0.02f) {
+            rr(c, r.left + 20f, r.bottom + 6f, r.left + 20f + (r.width() - 40f) * o.progress, r.bottom + 20f, 8f, k(0xFF66BB6A))
+        }
+    }
+
+    private fun drawStation(c: Canvas) {
+        val s = station
+        val r = s.rect
+        rr(c, r.left, r.top, r.right, r.bottom, 22f, k(0xFF8D6E63))
+        rr(c, r.left + 10f, r.top + 10f, r.right - 10f, r.top + 50f, 14f, k(0xFFA1887F))
+        text(c, "TOPPINGS", r.centerX(), r.top + 40f, 26f, k(0xFFFFFFFF))
+        val bx = floatArrayOf(r.left + 70f, r.centerX(), r.right - 70f)
+        val bc = intArrayOf(k(0xFFC0392B), k(0xFFF1E6D6), k(0xFF3E9B4F))
+        for (i in 0 until 3) {
+            circle(c, bx[i], r.top + 100f, 30f, k(0xFF5D4037))
+            circle(c, bx[i], r.top + 100f, 22f, bc[i])
+        }
+        rr(c, r.left + 20f, r.bottom + 6f, r.right - 20f, r.bottom + 20f, 8f, k(0xFF37393F))
+        if (s.progress > 0.02f) {
+            rr(c, r.left + 20f, r.bottom + 6f, r.left + 20f + (r.width() - 40f) * s.progress, r.bottom + 20f, 8f, k(0xFF66BB6A))
+        }
+        val z = s.inZone
+        rr(c, z.left, z.top, z.right, z.bottom, 18f, k(0x5590CAF9))
+        dashP.color = k(0xFF1E88E5)
+        c.drawRoundRect(z, 18f, 18f, dashP)
+        drawPizza(c, z.left + 42f, z.centerY(), 24f, false)
+        text(c, "x" + s.queue, z.centerX() + 34f, z.centerY() + 12f, 36f, k(0xFF0D47A1))
+        val o = s.outZone
+        rr(c, o.left, o.top, o.right, o.bottom, 18f, k(0x55FFB74D))
+        dashP.color = k(0xFFFF9800)
+        c.drawRoundRect(o, 18f, 18f, dashP)
+        for (i in 0 until s.stock) {
+            drawPizza(c, o.left + 26f + (i % 4) * 33f, o.top + 36f + (i / 4) * 48f, 14f, true)
+        }
+    }
+
+    private fun drawTable(c: Canvas, t: Table) {
+        // chairs
+        for (sx in floatArrayOf(t.cx - 85f, t.cx + 85f)) {
+            rr(c, sx - 18f, t.cy - 24f, sx + 18f, t.cy + 24f, 6f, k(0xFF2B2F42))
+            rr(c, sx - 12f, t.cy - 18f, sx + 12f, t.cy + 18f, 5f, k(0xFF3F80F0))
+        }
+        // table
+        rr(c, t.rect.left, t.rect.top + 8f, t.rect.right, t.rect.bottom + 8f, 14f, k(0x44000000))
+        rr(c, t.rect.left, t.rect.top, t.rect.right, t.rect.bottom, 14f, k(0xFFFF5A36))
+        if (t.state == 1) {
+            drawPizza(c, t.cx, t.cy, 22f, false)
+        } else if (t.state == 2) {
+            circle(c, t.cx - 16f, t.cy - 6f, 13f, k(0xFFF2F2F2))
+            circle(c, t.cx + 4f, t.cy + 8f, 11f, k(0xFFE0E0E0))
+            if (t.tip > 0) {
+                rr(c, t.cx + 8f, t.cy - 24f, t.cx + 46f, t.cy - 6f, 4f, k(0xFF43A047))
+                text(c, "$", t.cx + 27f, t.cy - 8f, 16f, k(0xFFFFFFFF))
+            }
+        }
+    }
+
+    private fun drawPad(c: Canvas, pad: Pad) {
+        if (!padActive(pad)) return
+        val r = pad.rect
+        if (pad.level >= pad.maxLevel) {
+            if (pad.kind == 3 || pad.kind == 4 || pad.kind >= 11) return
+            rr(c, r.left, r.top, r.right, r.bottom, 20f, k(0x66FFFFFF))
+            text(c, pad.title, r.centerX(), r.top + 40f, 26f, k(0xFF6D6D6D))
+            text(c, "MAX", r.centerX(), r.centerY() + 22f, 46f, k(0xFF43A047))
+            return
+        }
+        val cost = pad.cost()
+        val orange = k(0xFFF5B877)
+        rr(c, r.left, r.top, r.right, r.bottom, 20f, orange)
+        val frac = pad.paid.toFloat() / cost
+        if (frac > 0f) {
+            p.style = Paint.Style.FILL
+            p.color = k(0x8844C767)
+            val h = r.height() - 8f
+            c.drawRect(r.left + 4f, r.bottom - 4f - h * frac, r.right - 4f, r.bottom - 4f, p)
+        }
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 6f
+        p.color = k(0xFFFFFFFF)
+        c.drawRoundRect(r, 20f, 20f, p)
+        if (r.height() < 100f) {
+            text(c, pad.title + "   $" + (cost - pad.paid), r.centerX(), r.centerY() + 12f, 34f, k(0xFFFFFFFF))
+            return
+        }
+        text(c, pad.title, r.centerX(), r.top + 36f, 26f, k(0xFFFFFFFF))
+        text(c, "$" + (cost - pad.paid), r.centerX(), r.centerY() + 22f, 48f, k(0xFFFFFFFF))
+        if (pad.maxLevel > 1) {
+            for (i in 0 until pad.maxLevel) {
+                val dx = r.centerX() + (i - (pad.maxLevel - 1) / 2f) * 34f
+                circle(c, dx, r.bottom - 20f, 9f, if (i < pad.level) k(0xFF43A047) else k(0xFFFFFFFF))
+            }
+        }
+    }
+
+    private fun drawCustomer(c: Canvas, cu: Customer) {
+        var cx = cu.x
+        var cy = cu.y
+        var face = cu.face
+        if (cu.state == 2 && cu.table >= 0) {
+            val t = tables[cu.table]
+            cx = t.chairX
+            cy = t.cy + 10f
+            face = if (t.col == 0) 1f else -1f
+        }
+        drawPerson(c, cx, cy, face, cu.shirt, 0, k(0xFFA9CCE3), cu.carry, 0, 0, false)
+        if (cu.heart > 0f) {
+            val hy = cy - 140f
+            circle(c, cx - 9f, hy, 12f, k(0xFFE53935))
+            circle(c, cx + 9f, hy, 12f, k(0xFFE53935))
+            path.reset()
+            path.moveTo(cx - 20f, hy + 4f)
+            path.lineTo(cx + 20f, hy + 4f)
+            path.lineTo(cx, hy + 28f)
+            path.close()
+            p.style = Paint.Style.FILL
+            p.color = k(0xFFE53935)
+            c.drawPath(path, p)
+        }
+        val rp = cu.needPlain - cu.recvPlain
+        val rt = cu.needTop - cu.recvTop
+        if (cu.state == 0 && (rp > 0 || rt > 0)) {
+            val both = rp > 0 && rt > 0
+            val half = if (both) 85f else 52f
+            val bx = cu.x - 110f
+            val by = cu.y - 40f
+            rr(c, bx - half, by - 30f, bx + half, by + 30f, 18f, k(0xFFFFFFFF))
+            path.reset()
+            path.moveTo(bx + half - 2f, by - 10f)
+            path.lineTo(bx + half - 2f, by + 10f)
+            path.lineTo(bx + half + 14f, by)
+            path.close()
+            p.style = Paint.Style.FILL
+            p.color = k(0xFFFFFFFF)
+            c.drawPath(path, p)
+            if (both) {
+                drawPizza(c, bx - half + 30f, by, 18f, false)
+                text(c, "x" + rp, bx - half + 62f, by + 12f, 32f, k(0xFF3E2723))
+                drawPizza(c, bx + 18f, by, 18f, true)
+                text(c, "x" + rt, bx + 52f, by + 12f, 32f, k(0xFF3E2723))
+            } else if (rp > 0) {
+                drawPizza(c, bx - 20f, by, 20f, false)
+                text(c, "x" + rp, bx + 22f, by + 13f, 36f, k(0xFF3E2723))
+            } else {
+                drawPizza(c, bx - 20f, by, 20f, true)
+                text(c, "x" + rt, bx + 22f, by + 13f, 36f, k(0xFF3E2723))
+            }
+        }
+    }
+
+    private fun drawPerson(
+        c: Canvas, x: Float, y: Float, face: Float, shirt: Int, hat: Int, skin: Int,
+        plain: Int, top: Int, trash: Int, maxLabel: Boolean
+    ) {
+        p.style = Paint.Style.FILL
+        p.color = k(0x33000000)
+        c.drawOval(x - 30f, y + 6f, x + 30f, y + 26f, p)
+        val pants = k(0xFF2B3A67)
+        rr(c, x - 20f, y - 4f, x - 4f, y + 20f, 6f, pants)
+        rr(c, x + 4f, y - 4f, x + 20f, y + 20f, 6f, pants)
+        rr(c, x - 26f, y - 46f, x + 26f, y + 4f, 16f, shirt)
+        rr(c, x - 14f, y - 30f, x + 14f, y + 4f, 8f, k(0x33FFFFFF))
+        circle(c, x, y - 62f, 22f, skin)
+        p.style = Paint.Style.FILL
+        p.color = hat
+        tmp.set(x - 24f, y - 88f, x + 24f, y - 40f)
+        c.drawArc(tmp, 180f, 180f, true, p)
+        val bl = if (face > 0f) x + 2f else x - 32f
+        rr(c, bl, y - 68f, bl + 30f, y - 60f, 4f, hat)
+        val ex = x + face * 8f
+        circle(c, ex - 5f, y - 56f, 2.8f, k(0xFF3E2723))
+        circle(c, ex + 7f, y - 56f, 2.8f, k(0xFF3E2723))
+        val total = plain + top + trash
+        for (i in 0 until total) {
+            val bottom = y - 92f - i * 15f
+            if (i < plain + top) {
+                rr(c, x - 30f, bottom - 14f, x + 30f, bottom, 5f, if (i % 2 == 0) k(0xFFF1E4C8) else k(0xFFE3CDA0))
+                rr(c, x - 30f, bottom - 14f, x + 30f, bottom - 10f, 3f, if (i >= plain) k(0xFF43A047) else k(0xFFE53935))
+            } else {
+                circle(c, x, bottom - 9f, 15f, k(0xFFEDEDED))
+                circle(c, x + 5f, bottom - 12f, 6f, k(0xFFBDBDBD))
+            }
+        }
+        if (maxLabel) {
+            text(c, "MAX", x, y - 92f - total * 15f - 10f, 30f, k(0xFFFF6A00))
+        }
+    }
+
+    private fun drawGuide(c: Canvas) {
+        if (completed) return
+        val t = taskTarget ?: return
+        val tx = t.centerX()
+        val ty = t.centerY()
+        val dx = tx - px
+        val dy = ty - py
+        val dist = sqrt(dx * dx + dy * dy)
+        if (dist > 220f) {
+            val ux = dx / dist
+            val uy = dy / dist
+            val n = min(7, ((dist - 140f) / 80f).toInt())
+            for (i in 0 until n) {
+                val off = 90f + i * 80f + (time * 60f) % 80f
+                if (off > dist - 90f) continue
+                val ax = px + ux * off
+                val ay = py + uy * off
+                path.reset()
+                path.moveTo(ax + ux * 26f, ay + uy * 26f)
+                path.lineTo(ax - ux * 14f - uy * 24f, ay - uy * 14f + ux * 24f)
+                path.lineTo(ax - ux * 2f, ay - uy * 2f)
+                path.lineTo(ax - ux * 14f + uy * 24f, ay - uy * 14f - ux * 24f)
+                path.close()
+                p.style = Paint.Style.FILL
+                p.color = k(0xAA3DDC6B)
+                c.drawPath(path, p)
+            }
+        }
+        val by = t.top - 14f - abs(sin(time * 5f)) * 18f
+        path.reset()
+        path.moveTo(tx - 24f, by - 44f)
+        path.lineTo(tx + 24f, by - 44f)
+        path.lineTo(tx, by)
+        path.close()
+        p.style = Paint.Style.FILL
+        p.color = k(0xFFFF7FC0)
+        c.drawPath(path, p)
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 5f
+        p.color = k(0xFF3E2723)
+        c.drawPath(path, p)
+    }
+
+    // ------------------------------------------------------------------- hud
+    private fun drawHud(c: Canvas) {
+        val d = density
+        val w = width.toFloat()
+        val top = 30f * d
+
+        // blue band
+        p.style = Paint.Style.FILL
+        p.color = k(0xCC3E6EB4)
+        c.drawRect(0f, 0f, w, hudH, p)
+        p.color = k(0xFF2C4F8A)
+        c.drawRect(0f, hudH - 3f * d, w, hudH, p)
+
+        // level star + progress
+        val bl = 14f * d + 30f * d
+        val br = bl + 150f * d
+        rr(c, bl, top + 8f * d, br, top + 38f * d, 15f * d, k(0xFF455A64))
+        val f = (served.toFloat() / cfg.goal).coerceIn(0f, 1f)
+        if (f > 0f) rr(c, bl, top + 8f * d, bl + (br - bl) * f, top + 38f * d, 15f * d, k(0xFF43B02A))
+        text(c, served.toString() + "/" + cfg.goal, (bl + br) / 2f, top + 29f * d, 15f * d, k(0xFFFFFFFF))
+        drawStar(c, 14f * d + 24f * d, top + 24f * d, 26f * d, k(0xFFFFC107))
+        text(c, cfg.number.toString(), 14f * d + 24f * d, top + 33f * d, 22f * d, k(0xFFFFFFFF))
+
+        // money
+        val mr = w - 14f * d
+        rr(c, mr - 86f * d, top + 30f * d, mr, top + 52f * d, 11f * d, k(0xFFEAF1F7))
+        text(c, wallet.toString(), mr - 43f * d, top + 47f * d, 15f * d, k(0xFF1A237E))
+        rr(c, mr - 58f * d, top - 4f * d, mr - 14f * d, top + 26f * d, 5f * d, k(0xFF2E9E3F))
+        rr(c, mr - 52f * d, top + 1f * d, mr - 20f * d, top + 21f * d, 4f * d, k(0xFF66D26B))
+        text(c, "$", mr - 36f * d, top + 18f * d, 17f * d, k(0xFF1B5E20))
+
+        // menu button
+        menuBtn.set(14f * d, top + 58f * d, 54f * d, top + 98f * d)
+        rr(c, menuBtn.left, menuBtn.top, menuBtn.right, menuBtn.bottom, 10f * d, k(0xFFFFFFFF))
+        for (i in 0 until 3) {
+            rr(c, menuBtn.left + 7f * d, menuBtn.top + (8f + i * 11f) * d, menuBtn.right - 7f * d,
+                menuBtn.top + (14f + i * 11f) * d, 3f * d, k(0xFF1565C0))
+        }
+
+        // task banner
+        val bw = min(250f * d, w - 2f * 68f * d)
+        val bx = (w - bw) / 2f
+        val bt = top + 56f * d
+        val bb = bt + 54f * d
+        rr(c, bx, bt, bx + bw, bb, 27f * d, k(0xFFE9EEF5))
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 3f * d
+        p.color = k(0xFF3E6EB4)
+        c.drawRoundRect(bx, bt, bx + bw, bb, 27f * d, 27f * d, p)
+        val icx = bx + 32f * d
+        val icy = (bt + bb) / 2f
+        circle(c, icx, icy, 22f * d, k(0xFFB6C6EE))
+        drawTaskIcon(c, icx, icy, d)
+        circle(c, icx + 16f * d, icy + 16f * d, 8f * d, k(0xFF2E9E3F))
+        val tl = bx + 62f * d
+        val tr = bx + bw - 14f * d
+        p.textSize = 14f * d
+        p.typeface = Typeface.DEFAULT_BOLD
+        val full = p.measureText(taskTitle)
+        if (full <= tr - tl) {
+            text(c, taskTitle, (tl + tr) / 2f, bt + 24f * d, 14f * d, k(0xFF1F4FA8))
+        } else {
+            val sp = taskTitle.lastIndexOf(' ', taskTitle.length * 2 / 3)
+            if (sp > 0) {
+                text(c, taskTitle.substring(0, sp), (tl + tr) / 2f, bt + 17f * d, 13f * d, k(0xFF1F4FA8))
+                text(c, taskTitle.substring(sp + 1), (tl + tr) / 2f, bt + 31f * d, 13f * d, k(0xFF1F4FA8))
+            } else {
+                text(c, taskTitle, (tl + tr) / 2f, bt + 24f * d, 12f * d, k(0xFF1F4FA8))
+            }
+        }
+        rr(c, tl, bt + 35f * d, tr, bt + 49f * d, 7f * d, k(0xFF455A64))
+        val tf = (taskCur.toFloat() / taskMax).coerceIn(0f, 1f)
+        if (tf > 0f) rr(c, tl, bt + 35f * d, tl + (tr - tl) * tf, bt + 49f * d, 7f * d, k(0xFF2FC21E))
+        text(c, taskCur.toString() + "/" + taskMax, (tl + tr) / 2f, bt + 46f * d, 11f * d, k(0xFFFFFFFF))
+
+        // joystick
+        if (joyActive && !completed) {
+            circle(c, joyBaseX, joyBaseY, 60f * d, k(0x33FFFFFF))
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 3f * d
+            p.color = k(0x88FFFFFF)
+            c.drawCircle(joyBaseX, joyBaseY, 60f * d, p)
+            circle(c, joyKnobX, joyKnobY, 26f * d, k(0x99FFFFFF))
+        }
+    }
+
+    private fun drawTaskIcon(c: Canvas, x: Float, y: Float, d: Float) {
+        when (taskIcon) {
+            0 -> {
+                rr(c, x - 13f * d, y - 8f * d, x + 13f * d, y + 8f * d, 3f * d, k(0xFF2E9E3F))
+                circle(c, x, y, 5f * d, k(0xFFA5D6A7))
+            }
+            1 -> {
+                rr(c, x - 10f * d, y - 7f * d, x + 10f * d, y + 7f * d, 3f * d, k(0xFFFF5A36))
+                rr(c, x - 16f * d, y - 3f * d, x - 11f * d, y + 6f * d, 2f * d, k(0xFF2B2F42))
+                rr(c, x + 11f * d, y - 3f * d, x + 16f * d, y + 6f * d, 2f * d, k(0xFF2B2F42))
+            }
+            2 -> {
+                rr(c, x - 12f * d, y - 4f * d, x + 12f * d, y + 11f * d, 3f * d, k(0xFF5B5F6B))
+                rr(c, x - 12f * d, y - 12f * d, x + 12f * d, y - 2f * d, 5f * d, k(0xFFE8472F))
+            }
+            3 -> {
+                rr(c, x - 14f * d, y - 4f * d, x + 14f * d, y + 9f * d, 3f * d, k(0xFFE8472F))
+                rr(c, x - 8f * d, y - 12f * d, x + 2f * d, y - 3f * d, 2f * d, k(0xFF212121))
+            }
+            4 -> drawPizza(c, x, y, 12f * d, false)
+            else -> {
+                circle(c, x, y - 6f * d, 6f * d, k(0xFF9CC3DD))
+                rr(c, x - 8f * d, y, x + 8f * d, y + 12f * d, 4f * d, k(0xFF9CC3DD))
+            }
+        }
+    }
+
+    private fun drawCompass(c: Canvas) {
+        val t = taskTarget ?: return
+        if (completed) return
+        val d = density
+        val cx = width - 48f * d
+        val cy = height - 90f * d
+        circle(c, cx, cy, 30f * d, k(0xFF2F8FE8))
+        circle(c, cx, cy, 25f * d, k(0xFFFFFFFF))
+        val ang = atan2(t.centerY() - py, t.centerX() - px)
+        val half = 1.5708f
+        val r1 = 20f * d
+        val r2 = 6f * d
+        path.reset()
+        path.moveTo(cx + cos(ang) * r1, cy + sin(ang) * r1)
+        path.lineTo(cx + cos(ang + half) * r2, cy + sin(ang + half) * r2)
+        path.lineTo(cx + cos(ang - half) * r2, cy + sin(ang - half) * r2)
+        path.close()
+        p.style = Paint.Style.FILL
+        p.color = k(0xFFE53935)
+        c.drawPath(path, p)
+        path.reset()
+        path.moveTo(cx - cos(ang) * r1, cy - sin(ang) * r1)
+        path.lineTo(cx + cos(ang + half) * r2, cy + sin(ang + half) * r2)
+        path.lineTo(cx + cos(ang - half) * r2, cy + sin(ang - half) * r2)
+        path.close()
+        p.color = k(0xFFB0BEC5)
+        c.drawPath(path, p)
+    }
+
+    private fun drawToast(c: Canvas) {
+        if (toastT <= 0f || toast.isEmpty() || screen == 2) return
+        val d = density
+        p.textSize = 16f * d
+        p.typeface = Typeface.DEFAULT_BOLD
+        val tw = p.measureText(toast)
+        val cx = width / 2f
+        val cy = height * 0.84f
+        rr(c, cx - tw / 2f - 18f * d, cy - 22f * d, cx + tw / 2f + 18f * d, cy + 14f * d, 18f * d, k(0xCC000000))
+        text(c, toast, cx, cy, 16f * d, k(0xFFFFFFFF))
     }
 
     private fun drawComplete(c: Canvas) {
@@ -1322,6 +1899,56 @@ class GameView(context: Context) : View(context) {
         text(c, "MENU", btnMenu.centerX(), btnMenu.centerY() + 6f * d, 17f * d, k(0xFFFFFFFF))
     }
 
+    // ----------------------------------------------------------------- intro
+    private fun drawIntro(c: Canvas) {
+        val d = density
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val cx = w / 2f
+        val white = k(0xFFFFFFFF)
+        c.drawRect(0f, 0f, w, h, bgPaint)
+        val t = introT
+        if (t < 3.2f) {
+            val ph = if (t < 1.6f) t else t - 1.6f
+            val a = min(1f, ph / 0.4f) * min(1f, (1.6f - ph) / 0.4f)
+            if (t < 1.6f) {
+                // studio banner
+                val bw = 270f * d
+                val bt = h * 0.30f
+                rr(c, cx - bw / 2f, bt, cx + bw / 2f, bt + 88f * d, 12f * d, fade(white, a))
+                text(c, "RUSH GAMES", cx, bt + 58f * d, 34f * d, fade(k(0xFF2E7BE0), a))
+                text(c, "presents", cx, bt + 120f * d, 15f * d, fade(white, a * 0.85f))
+                // second logo block
+                val ly = h * 0.62f
+                circle(c, cx - 110f * d, ly, 46f * d, fade(white, a))
+                circle(c, cx - 110f * d, ly, 36f * d, fade(k(0xFF8E44E0), a))
+                text(c, "PIZZA", cx + 20f * d, ly - 4f * d, 38f * d, fade(white, a))
+                text(c, "RUSH", cx + 20f * d, ly + 34f * d, 38f * d, fade(white, a))
+                if (a > 0.5f) drawPizza(c, cx - 110f * d, ly, 24f * d, true)
+            } else {
+                // title
+                val s = 0.8f + 0.2f * min(1f, ph / 0.5f)
+                drawPizza(c, cx, h * 0.34f, 70f * d * s, true)
+                text(c, "PIZZA RUSH", cx, h * 0.50f, 54f * d * s, fade(white, a))
+                text(c, "Cook. Serve. Grow.", cx, h * 0.50f + 44f * d, 18f * d, fade(white, a * 0.9f))
+            }
+        } else {
+            val f = ((t - 3.2f) / 2.0f).coerceIn(0f, 1f)
+            val tip = tips[(t * 0.9f).toInt() % tips.size]
+            text(c, tip, cx, h * 0.44f, 17f * d, white)
+            val bw = 260f * d
+            val l = cx - bw / 2f
+            val tp = h * 0.47f
+            val bt = tp + 36f * d
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 3f * d
+            p.color = white
+            c.drawRoundRect(l, tp, l + bw, bt, 18f * d, 18f * d, p)
+            rr(c, l + 6f * d, tp + 6f * d, l + 6f * d + (bw - 12f * d) * f, bt - 6f * d, 12f * d, white)
+            text(c, "Loading...", cx, bt + 34f * d, 14f * d, fade(white, 0.8f))
+        }
+    }
+
     // ------------------------------------------------------------------ menu
     private fun drawMenu(c: Canvas) {
         val d = density
@@ -1350,11 +1977,15 @@ class GameView(context: Context) : View(context) {
         )
         collectRect.set(w - 24f * m - 150f * m, y0 + 146f * m, w - 36f * m, y0 + 196f * m)
         val ready = pending >= 1
-        rr(c, collectRect.left, collectRect.top, collectRect.right, collectRect.bottom, 16f * m,
-            if (ready) k(0xFF43A047) else k(0xFF8D8D8D))
+        rr(
+            c, collectRect.left, collectRect.top, collectRect.right, collectRect.bottom, 16f * m,
+            if (ready) k(0xFF43A047) else k(0xFF8D8D8D)
+        )
         text(c, "COLLECT", collectRect.centerX(), collectRect.top + 22f * m, 14f * m, white)
-        text(c, "+$" + pending, collectRect.centerX(), collectRect.top + 40f * m, 14f * m,
-            if (ready) k(0xFFFFF59D) else k(0xFFDDDDDD))
+        text(
+            c, "+$" + pending, collectRect.centerX(), collectRect.top + 40f * m, 14f * m,
+            if (ready) k(0xFFFFF59D) else k(0xFFDDDDDD)
+        )
 
         // restaurants
         text(c, "RESTAURANTS", 28f * m, y0 + 232f * m, 13f * m, k(0xFFFFF3E0), Paint.Align.LEFT)
@@ -1369,8 +2000,10 @@ class GameView(context: Context) : View(context) {
             text(c, levels[i].name, r.left + 72f * m, r.top + 28f * m, 18f * m, dark, Paint.Align.LEFT)
             if (open) {
                 for (s in 0 until 3) {
-                    drawStar(c, r.left + 84f * m + s * 26f * m, r.top + 50f * m, 10f * m,
-                        if (s < bestStars[i]) k(0xFFFFC107) else k(0xFFCFC6B4))
+                    drawStar(
+                        c, r.left + 84f * m + s * 26f * m, r.top + 50f * m, 10f * m,
+                        if (s < bestStars[i]) k(0xFFFFC107) else k(0xFFCFC6B4)
+                    )
                 }
                 text(c, "Serve " + levels[i].goal, r.right - 16f * m, r.top + 56f * m, 13f * m, soft, Paint.Align.RIGHT)
             } else {
@@ -1390,8 +2023,10 @@ class GameView(context: Context) : View(context) {
             b.set(w - 36f * m - 104f * m, top + 10f * m, w - 36f * m, top + 50f * m)
             val maxed = lv >= 5
             val can = !maxed && bank >= perkCost(lv)
-            rr(c, b.left, b.top, b.right, b.bottom, 14f * m,
-                if (maxed) k(0xFF9E9E9E) else if (can) k(0xFF43A047) else k(0xFFBDBDBD))
+            rr(
+                c, b.left, b.top, b.right, b.bottom, 14f * m,
+                if (maxed) k(0xFF9E9E9E) else if (can) k(0xFF43A047) else k(0xFFBDBDBD)
+            )
             text(c, if (maxed) "MAX" else "$" + perkCost(lv), b.centerX(), b.centerY() + 6f * m, 16f * m, white)
         }
 
